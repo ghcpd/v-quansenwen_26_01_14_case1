@@ -11,7 +11,7 @@ set -e
 # Configuration
 ITERATIONS=${ITERATIONS:-50000}
 READERS=${READERS:-8}
-RUNS=${RUNS:-5}
+RUNS=${RUNS:-10}
 BUILD_TYPE=${BUILD_TYPE:-asan}
 
 # Colors for output
