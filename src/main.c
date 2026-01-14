@@ -58,44 +58,38 @@ PLATFORM_THREAD_RETURN reader_thread(void *arg)
     while (!ATOMIC_LOAD(&state->stop_flag)) {
         refobj_t *obj = NULL;
 
-        /* Get the shared object pointer */
+        /*
+         * Acquire a reference safely by performing the get-if-alive
+         * while holding the `obj_lock` so that the releaser cannot
+         * free the object between the pointer read and the refcount
+         * increment. This keeps the critical region small and avoids
+         * the check-then-use UAF.
+         */
         platform_mutex_lock(&state->obj_lock);
         obj = state->obj;
+        refobj_t *acquired = NULL;
+        if (obj) {
+            acquired = refobj_get_if_alive(obj);
+        }
         platform_mutex_unlock(&state->obj_lock);
 
-        if (!obj) {
+        if (!acquired) {
             ATOMIC_FETCH_ADD(&state->failed_gets, 1);
             continue;
         }
 
-        /*
-         * BUGGY PATTERN:
-         * Try to get a reference using the racy get_if_alive.
-         * This can return a pointer to freed memory!
-         */
-        refobj_t *acquired = refobj_get_if_alive(obj);
+        /* We hold a reference (acquired != NULL) and can safely use the object. */
+        int result = refobj_use(acquired);
 
-        if (acquired) {
-            /*
-             * We think we have a valid reference, but due to the race,
-             * the object may have been freed between our check and now.
-             */
-
-            /* Use the object - this is where UAF manifests */
-            int result = refobj_use(acquired);
-
-            if (result != 0) {
-                ATOMIC_FETCH_ADD(&state->uaf_detected, 1);
-                fprintf(stderr, "[Reader %d] UAF detected during use!\n", tid);
-            } else {
-                ATOMIC_FETCH_ADD(&state->successful_uses, 1);
-            }
-
-            /* Release our reference */
-            refobj_release(acquired);
+        if (result != 0) {
+            ATOMIC_FETCH_ADD(&state->uaf_detected, 1);
+            fprintf(stderr, "[Reader %d] UAF detected during use!\n", tid);
         } else {
-            ATOMIC_FETCH_ADD(&state->failed_gets, 1);
+            ATOMIC_FETCH_ADD(&state->successful_uses, 1);
         }
+
+        /* Release our reference */
+        refobj_release(acquired);
 
         /* Small delay to vary timing */
         for (volatile int i = 0; i < 50; i++) { }
