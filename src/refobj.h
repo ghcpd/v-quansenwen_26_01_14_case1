@@ -8,6 +8,7 @@
 #ifndef REFOBJ_H
 #define REFOBJ_H
 
+#include "platform.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -22,14 +23,13 @@
  * Reference-counted object structure
  *
  * Fields:
- *   refcount - Reference counter (intentionally NOT using proper atomics
- *              for the check-then-use pattern to demonstrate the bug)
+ *   refcount - Reference counter (atomic)
  *   magic    - Canary value to detect use-after-free
  *   payload  - Data buffer that can be corrupted on UAF
  *   id       - Object identifier for debugging
  */
 typedef struct refobj {
-    volatile int refcount;              /* Reference count */
+    ATOMIC_INT refcount;                /* Reference count (atomic) */
     volatile uint32_t magic;            /* Magic canary value */
     char payload[REFOBJ_PAYLOAD_SIZE];  /* Data payload */
     int id;                             /* Object ID for debugging */
