@@ -1,10 +1,12 @@
 /*
  * refobj.c - Reference-counted object implementation
  *
- * INTENTIONALLY BUGGY: Contains a check-then-use race condition.
+ * FIXED: Now uses atomic compare-exchange for safe "acquire if not zero"
+ * pattern, preventing check-then-use race conditions.
  */
 
 #include "refobj.h"
+#include "platform.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -18,7 +20,7 @@ refobj_t *refobj_create(int id)
         return NULL;
     }
 
-    obj->refcount = 1;
+    ATOMIC_STORE(&obj->refcount, 1);
     obj->magic = REFOBJ_MAGIC_ALIVE;
     obj->id = id;
 
@@ -34,14 +36,19 @@ refobj_t *refobj_create(int id)
 }
 
 /*
- * BUGGY get-if-alive implementation
+ * FIXED: Atomic acquire-if-not-zero implementation
  *
- * The race condition:
- *   1. Thread A reads refcount and sees > 0
- *   2. Thread B decrements refcount to 0 and frees object
- *   3. Thread A increments refcount of freed memory (UAF!)
+ * This uses atomic compare-exchange to atomically:
+ * 1. Read the current refcount
+ * 2. Check if it's > 0
+ * 3. Increment it only if the check passed
  *
- * Correct implementation would use atomic compare-exchange.
+ * All three steps are atomic - no race window exists between check and increment.
+ *
+ * This pattern mirrors Linux's refcount_inc_not_zero():
+ * The CAS loop ensures that the object cannot be freed between
+ * our check and increment, because if another thread frees it
+ * (decrementing to 0), the CAS will fail and we'll retry or fail safely.
  */
 refobj_t *refobj_get_if_alive(refobj_t *obj)
 {
@@ -50,45 +57,58 @@ refobj_t *refobj_get_if_alive(refobj_t *obj)
     }
 
     /*
-     * BUG: Non-atomic check-then-act pattern
+     * FIXED: Atomic compare-exchange loop
      *
-     * There is a race window between checking refcount > 0
-     * and incrementing it. Another thread can decrement to 0
-     * and free the object during this window.
+     * This is a spin-loop that safely acquires a reference if the object
+     * is still alive. The key difference from the buggy version:
+     * - We read, check, and increment atomically via CAS
+     * - If another thread increments/decrements between our read and CAS,
+     *   the CAS fails and we retry
+     * - If the object reaches 0 (freed), our CAS will fail on the next retry
+     *
+     * Additional safety: We also check if the object is marked as freed.
+     * This provides defense-in-depth against any edge cases.
      */
 
-    /* Step 1: Check if object appears alive */
-    if (obj->refcount > 0) {
-        /*
-         * RACE WINDOW HERE!
-         *
-         * Between the check above and the increment below,
-         * another thread can:
-         *   - Decrement refcount to 0
-         *   - Free the object
-         *
-         * Then our increment operates on freed memory.
-         */
+    for (;;) {
+        /* Atomically read the current refcount */
+        int current = ATOMIC_LOAD(&obj->refcount);
 
-        /* Small spin to widen the race window */
-        volatile int spin = 0;
-        for (int i = 0; i < 100; i++) {
-            spin += i;
+        /* If already dead (freed), return NULL */
+        if (current <= 0) {
+            return NULL;
         }
-        (void)spin;
 
-        /* Step 2: Increment refcount (may be operating on freed memory!) */
-        obj->refcount++;
+        /* Double-check: if object is marked freed, return NULL */
+        if (obj->magic != REFOBJ_MAGIC_ALIVE) {
+            return NULL;
+        }
+
+        /* Try to atomically increment it */
+        int next = current + 1;
+        
+        /*
+         * ATOMIC_CMP_EXCHANGE is a compare-and-swap:
+         * If refcount still equals 'current', atomically set it to 'next' and return true.
+         * Otherwise return false, and 'current' is updated to the new actual value.
+         *
+         * This ensures that:
+         * - If we successfully CAS, we have a valid reference (atomic transition)
+         * - If CAS fails, we retry (loop continues) or detect death
+         */
+        if (ATOMIC_CMP_EXCHANGE(&obj->refcount, &current, next)) {
+            /* CAS succeeded - we successfully acquired a reference */
 
 #ifdef DEBUG
-        fprintf(stderr, "[DEBUG] get_if_alive: object %d refcount now %d\n",
-                obj->id, obj->refcount);
+            fprintf(stderr, "[DEBUG] get_if_alive: object %d refcount now %d\n",
+                    obj->id, next);
 #endif
 
-        return obj;
-    }
+            return obj;
+        }
 
-    return NULL;
+        /* CAS failed - another thread modified refcount, loop and retry */
+    }
 }
 
 /*
@@ -100,24 +120,38 @@ void refobj_release(refobj_t *obj)
         return;
     }
 
-    /* Decrement refcount */
-    int old_refcount = obj->refcount;
-    obj->refcount--;
+    /*
+     * FIXED: Use atomic fetch-add for safe decrement
+     *
+     * This atomically returns the OLD value and decrements by 1.
+     * We check if the old value was 1 (meaning we're the last holder).
+     *
+     * IMPORTANT: To prevent races, we mark the object as FREED before
+     * actually freeing the memory. This prevents any subsequent CAS
+     * operations on the refcount from succeeding, because:
+     *  - Threads checking the magic value will see it's freed
+     *  - Threads in CAS loops will be operating on marked-freed memory
+     */
+    int old_refcount = ATOMIC_FETCH_ADD(&obj->refcount, -1);
 
 #ifdef DEBUG
     fprintf(stderr, "[DEBUG] Release: object %d refcount %d -> %d\n",
-            obj->id, old_refcount, obj->refcount);
+            obj->id, old_refcount, old_refcount - 1);
 #endif
-    (void)old_refcount;
 
-    /* If refcount reached 0, free the object */
-    if (obj->refcount == 0) {
+    /* If we were the last holder (old refcount was 1), free the object */
+    if (old_refcount == 1) {
 #ifdef DEBUG
         fprintf(stderr, "[DEBUG] Freeing object %d at %p\n", obj->id, (void *)obj);
 #endif
 
-        /* Mark as freed before freeing (for detection) */
-        obj->magic = REFOBJ_MAGIC_FREED;
+        /*
+         * Mark as freed BEFORE freeing memory.
+         * This is critical: ensures that any thread still in a CAS loop
+         * or trying to use the object will see REFOBJ_MAGIC_FREED
+         * and recognize it as an error rather than valid memory.
+         */
+        ATOMIC_STORE((int *)&obj->magic, (int)REFOBJ_MAGIC_FREED);
 
         /* Poison the payload to make UAF more detectable */
         memset(obj->payload, 0xFF, REFOBJ_PAYLOAD_SIZE);
