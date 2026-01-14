@@ -9,10 +9,11 @@ This project intentionally contains a buggy "get-if-alive" pattern commonly foun
 in kernel code and reference-counted systems:
 
 ```c
-// BUGGY PATTERN (intentional)
-if (obj->refcount > 0) {
-    // Race window here! Another thread can decrement and free
-    use(obj);  // Potential UAF
+// FIXED PATTERN (atomic acquire-if-not-zero)
+if (refobj_get_if_alive(obj)) {
+    /* Safe to use the object; the acquire ensured it is still alive */
+    use(obj);
+    refobj_release(obj);
 }
 ```
 

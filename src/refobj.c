@@ -9,6 +9,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <assert.h>
+#include <stdatomic.h>
 
 /* Create a new reference-counted object */
 refobj_t *refobj_create(int id)
@@ -18,8 +19,8 @@ refobj_t *refobj_create(int id)
         return NULL;
     }
 
-    obj->refcount = 1;
-    obj->magic = REFOBJ_MAGIC_ALIVE;
+    atomic_init(&obj->refcount, 1);
+    atomic_store(&obj->magic, REFOBJ_MAGIC_ALIVE);
     obj->id = id;
 
     /* Initialize payload with a known pattern */
@@ -34,14 +35,11 @@ refobj_t *refobj_create(int id)
 }
 
 /*
- * BUGGY get-if-alive implementation
+ * Safe get-if-alive implementation
  *
- * The race condition:
- *   1. Thread A reads refcount and sees > 0
- *   2. Thread B decrements refcount to 0 and frees object
- *   3. Thread A increments refcount of freed memory (UAF!)
- *
- * Correct implementation would use atomic compare-exchange.
+ * Atomically increments refcount only if it is non-zero. This uses
+ * a compare-exchange loop to avoid the check-then-use race where
+ * an object could be freed between the check and the increment.
  */
 refobj_t *refobj_get_if_alive(refobj_t *obj)
 {
@@ -49,43 +47,19 @@ refobj_t *refobj_get_if_alive(refobj_t *obj)
         return NULL;
     }
 
-    /*
-     * BUG: Non-atomic check-then-act pattern
-     *
-     * There is a race window between checking refcount > 0
-     * and incrementing it. Another thread can decrement to 0
-     * and free the object during this window.
-     */
-
-    /* Step 1: Check if object appears alive */
-    if (obj->refcount > 0) {
-        /*
-         * RACE WINDOW HERE!
-         *
-         * Between the check above and the increment below,
-         * another thread can:
-         *   - Decrement refcount to 0
-         *   - Free the object
-         *
-         * Then our increment operates on freed memory.
-         */
-
-        /* Small spin to widen the race window */
-        volatile int spin = 0;
-        for (int i = 0; i < 100; i++) {
-            spin += i;
-        }
-        (void)spin;
-
-        /* Step 2: Increment refcount (may be operating on freed memory!) */
-        obj->refcount++;
-
+    /* Try to increment the refcount only if non-zero */
+    int old = atomic_load_explicit(&obj->refcount, memory_order_relaxed);
+    while (old != 0) {
+        int desired = old + 1;
+        if (atomic_compare_exchange_weak_explicit(&obj->refcount, &old, desired,
+                                                  memory_order_acquire, memory_order_relaxed)) {
 #ifdef DEBUG
-        fprintf(stderr, "[DEBUG] get_if_alive: object %d refcount now %d\n",
-                obj->id, obj->refcount);
+            fprintf(stderr, "[DEBUG] get_if_alive: object %d refcount now %d\n",
+                    obj->id, desired);
 #endif
-
-        return obj;
+            return obj;
+        }
+        /* old updated with latest value; loop */
     }
 
     return NULL;
@@ -100,27 +74,29 @@ void refobj_release(refobj_t *obj)
         return;
     }
 
-    /* Decrement refcount */
-    int old_refcount = obj->refcount;
-    obj->refcount--;
+    /* Atomically decrement refcount and check previous value */
+    int prev = atomic_fetch_sub_explicit(&obj->refcount, 1, memory_order_acq_rel);
 
 #ifdef DEBUG
-    fprintf(stderr, "[DEBUG] Release: object %d refcount %d -> %d\n",
-            obj->id, old_refcount, obj->refcount);
+    fprintf(stderr, "[DEBUG] Release: object %d refcount was %d -> %d\n",
+            obj->id, prev, prev - 1);
 #endif
-    (void)old_refcount;
 
-    /* If refcount reached 0, free the object */
-    if (obj->refcount == 0) {
+    /* If prev == 1, we just dropped to zero and must free */
+    if (prev == 1) {
 #ifdef DEBUG
         fprintf(stderr, "[DEBUG] Freeing object %d at %p\n", obj->id, (void *)obj);
 #endif
 
         /* Mark as freed before freeing (for detection) */
-        obj->magic = REFOBJ_MAGIC_FREED;
+        atomic_store(&obj->magic, REFOBJ_MAGIC_FREED);
 
         /* Poison the payload to make UAF more detectable */
         memset(obj->payload, 0xFF, REFOBJ_PAYLOAD_SIZE);
+
+        /* Ensure memory ordering: acquire fence to synchronize with any
+         * successful acquire from refobj_get_if_alive() that saw prior state. */
+        atomic_thread_fence(memory_order_acquire);
 
         /* Actually free the memory */
         free(obj);
@@ -137,12 +113,13 @@ int refobj_use(refobj_t *obj)
     }
 
     /* Check magic value - detects use-after-free */
-    if (obj->magic != REFOBJ_MAGIC_ALIVE) {
+    uint32_t magic = atomic_load_explicit(&obj->magic, memory_order_acquire);
+    if (magic != REFOBJ_MAGIC_ALIVE) {
         fprintf(stderr,
                 "!!! USE-AFTER-FREE DETECTED !!!\n"
                 "Object magic: 0x%08X (expected 0x%08X)\n"
                 "Object at: %p\n",
-                obj->magic, REFOBJ_MAGIC_ALIVE, (void *)obj);
+                magic, REFOBJ_MAGIC_ALIVE, (void *)obj);
 
         /* Return error instead of asserting, so stats can be collected */
         return -1;
@@ -175,5 +152,5 @@ int refobj_is_valid(refobj_t *obj)
     if (!obj) {
         return 0;
     }
-    return obj->magic == REFOBJ_MAGIC_ALIVE;
+    return atomic_load_explicit(&obj->magic, memory_order_acquire) == REFOBJ_MAGIC_ALIVE;
 }

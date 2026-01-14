@@ -18,21 +18,21 @@
 /* Payload size for the object */
 #define REFOBJ_PAYLOAD_SIZE 64
 
-/*
- * Reference-counted object structure
+/* Reference-counted object structure (fixed)
  *
  * Fields:
- *   refcount - Reference counter (intentionally NOT using proper atomics
- *              for the check-then-use pattern to demonstrate the bug)
- *   magic    - Canary value to detect use-after-free
+ *   refcount - Atomic reference counter (fixed to avoid check-then-use races)
+ *   magic    - Atomic canary value to detect use-after-free
  *   payload  - Data buffer that can be corrupted on UAF
  *   id       - Object identifier for debugging
  */
+#include <stdatomic.h>
+
 typedef struct refobj {
-    volatile int refcount;              /* Reference count */
-    volatile uint32_t magic;            /* Magic canary value */
-    char payload[REFOBJ_PAYLOAD_SIZE];  /* Data payload */
-    int id;                             /* Object ID for debugging */
+    atomic_int refcount;               /* Reference count (atomic) */
+    atomic_uint magic;                 /* Magic canary value (atomic) */
+    char payload[REFOBJ_PAYLOAD_SIZE]; /* Data payload */
+    int id;                            /* Object ID for debugging */
 } refobj_t;
 
 /*
@@ -43,12 +43,12 @@ typedef struct refobj {
 refobj_t *refobj_create(int id);
 
 /*
- * Increment reference count
+ * Increment reference count if object is still alive
  *
- * This is the BUGGY "get-if-alive" pattern:
- *   - Checks if refcount > 0
- *   - If so, increments and returns the object
- *   - Race window exists between check and increment!
+ * This function atomically acquires a reference only if the
+ * refcount is non-zero (compare-exchange loop). This mirrors
+ * Linux's refcount_inc_not_zero behavior and avoids the classic
+ * check-then-use race that could lead to UAF.
  *
  * Returns: obj if successfully acquired, NULL if object is "dead"
  */
