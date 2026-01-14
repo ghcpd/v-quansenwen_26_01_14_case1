@@ -143,6 +143,8 @@
     #define ATOMIC_LOAD(ptr) atomic_load(ptr)
     #define ATOMIC_STORE(ptr, val) atomic_store(ptr, val)
     #define ATOMIC_FETCH_ADD(ptr, val) atomic_fetch_add(ptr, val)
+    #define ATOMIC_COMPARE_EXCHANGE_WEAK(ptr, expected, desired) \
+        atomic_compare_exchange_weak(ptr, expected, desired)
 #elif defined(_WIN32)
     /* Windows intrinsics fallback */
     #define ATOMIC_INT volatile long
@@ -151,6 +153,9 @@
     #define ATOMIC_LOAD(ptr) (*(ptr))
     #define ATOMIC_STORE(ptr, val) (*(ptr) = (val))
     #define ATOMIC_FETCH_ADD(ptr, val) InterlockedExchangeAdd((ptr), (val))
+    #define ATOMIC_COMPARE_EXCHANGE_WEAK(ptr, expected, desired) \
+        ({ LONG old = InterlockedCompareExchange((LONG volatile *)ptr, desired, *expected); \
+           if (old == *expected) 1 else { *expected = old; 0; } })
 #else
     /* GCC/Clang builtins fallback */
     #define ATOMIC_INT volatile int
@@ -159,6 +164,8 @@
     #define ATOMIC_LOAD(ptr) __atomic_load_n(ptr, __ATOMIC_SEQ_CST)
     #define ATOMIC_STORE(ptr, val) __atomic_store_n(ptr, val, __ATOMIC_SEQ_CST)
     #define ATOMIC_FETCH_ADD(ptr, val) __atomic_fetch_add(ptr, val, __ATOMIC_SEQ_CST)
+    #define ATOMIC_COMPARE_EXCHANGE_WEAK(ptr, expected, desired) \
+        __atomic_compare_exchange_n(ptr, expected, desired, 1, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
 #endif
 
 #endif /* PLATFORM_H */

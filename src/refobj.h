@@ -11,6 +11,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#include "platform.h"
+
 /* Magic value to detect use-after-free */
 #define REFOBJ_MAGIC_ALIVE  0xDEADBEEF
 #define REFOBJ_MAGIC_FREED  0xFEEDFACE
@@ -29,7 +31,7 @@
  *   id       - Object identifier for debugging
  */
 typedef struct refobj {
-    volatile int refcount;              /* Reference count */
+    ATOMIC_INT refcount;              /* Reference count */
     volatile uint32_t magic;            /* Magic canary value */
     char payload[REFOBJ_PAYLOAD_SIZE];  /* Data payload */
     int id;                             /* Object ID for debugging */
