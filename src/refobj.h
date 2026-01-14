@@ -10,6 +10,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "platform.h"
 
 /* Magic value to detect use-after-free */
 #define REFOBJ_MAGIC_ALIVE  0xDEADBEEF
@@ -22,14 +23,13 @@
  * Reference-counted object structure
  *
  * Fields:
- *   refcount - Reference counter (intentionally NOT using proper atomics
- *              for the check-then-use pattern to demonstrate the bug)
+ *   refcount - Reference counter (ATOMIC for thread-safe refcounting)
  *   magic    - Canary value to detect use-after-free
  *   payload  - Data buffer that can be corrupted on UAF
  *   id       - Object identifier for debugging
  */
 typedef struct refobj {
-    volatile int refcount;              /* Reference count */
+    ATOMIC_INT refcount;                /* Reference count (atomic) */
     volatile uint32_t magic;            /* Magic canary value */
     char payload[REFOBJ_PAYLOAD_SIZE];  /* Data payload */
     int id;                             /* Object ID for debugging */
@@ -43,14 +43,13 @@ typedef struct refobj {
 refobj_t *refobj_create(int id);
 
 /*
- * Increment reference count
+ * Increment reference count atomically if not zero
  *
- * This is the BUGGY "get-if-alive" pattern:
- *   - Checks if refcount > 0
- *   - If so, increments and returns the object
- *   - Race window exists between check and increment!
+ * This implements a safe "get-if-alive" pattern similar to Linux's
+ * refcount_inc_not_zero(). Uses atomic compare-exchange to ensure
+ * no race window exists between check and increment.
  *
- * Returns: obj if successfully acquired, NULL if object is "dead"
+ * Returns: obj if successfully acquired, NULL if object is "dead" (refcount was 0)
  */
 refobj_t *refobj_get_if_alive(refobj_t *obj);
 

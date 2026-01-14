@@ -1,8 +1,8 @@
 /*
  * main.c - Multi-threaded stress test for refcount race condition
  *
- * This program spawns multiple threads to trigger the race condition
- * in refobj_get_if_alive().
+ * This program spawns multiple threads to stress-test the refcount
+ * implementation and verify it correctly handles concurrent access.
  */
 
 #include <stdio.h>
@@ -69,19 +69,20 @@ PLATFORM_THREAD_RETURN reader_thread(void *arg)
         }
 
         /*
-         * BUGGY PATTERN:
-         * Try to get a reference using the racy get_if_alive.
-         * This can return a pointer to freed memory!
+         * SAFE PATTERN (after fix):
+         * Try to get a reference using atomic get_if_alive.
+         * Returns NULL if object is being freed, otherwise atomically
+         * increments refcount without a race window.
          */
         refobj_t *acquired = refobj_get_if_alive(obj);
 
         if (acquired) {
             /*
-             * We think we have a valid reference, but due to the race,
-             * the object may have been freed between our check and now.
+             * We have a valid reference acquired atomically.
+             * The object cannot be freed until we release it.
              */
 
-            /* Use the object - this is where UAF manifests */
+            /* Use the object safely */
             int result = refobj_use(acquired);
 
             if (result != 0) {
@@ -149,14 +150,13 @@ PLATFORM_THREAD_RETURN releaser_thread(void *arg)
         old_obj = state->obj;
         state->obj = new_obj;
         platform_mutex_unlock(&state->obj_lock);
-
         /*
          * Release the old object.
          *
-         * CRITICAL: A reader thread may have passed the refcount > 0 check
-         * but not yet incremented refcount. When we release here (decrementing
-         * to 0), the object gets freed. The reader then continues to access
-         * freed memory.
+         * SAFE (after fix): The atomic get_if_alive ensures readers cannot
+         * be in a race window. Either they successfully incremented before
+         * this release (keeping object alive), or they see refcount=0 and
+         * get NULL, preventing use-after-free.
          */
         if (old_obj) {
             refobj_release(old_obj);
@@ -220,14 +220,14 @@ int main(int argc, char *argv[])
     }
 
     printf("==============================================\n");
-    printf("  Refcount Race Condition Stress Test\n");
+    printf("  Refcount Stress Test (FIXED)\n");
     printf("==============================================\n");
     printf("Iterations:     %d\n", iterations);
     printf("Reader threads: %d\n", num_readers);
     printf("----------------------------------------------\n");
-    printf("This test demonstrates a check-then-use race\n");
-    printf("condition in refcount handling. Failures are\n");
-    printf("intermittent and timing-dependent.\n");
+    printf("This test verifies atomic refcount operations\n");
+    printf("prevent use-after-free under heavy concurrent\n");
+    printf("load. Should consistently pass.\n");
     printf("----------------------------------------------\n\n");
 
     /* Initialize shared state */
@@ -316,15 +316,16 @@ int main(int argc, char *argv[])
     long uaf = (long)ATOMIC_LOAD(&state.uaf_detected);
     if (uaf > 0) {
         printf("STATUS: FAILURE - Use-after-free detected!\n");
-        printf("\nThe race condition was triggered. This is the\n");
-        printf("expected (buggy) behavior of this demo.\n");
+        printf("\nUnexpected: The fix should prevent UAF.\n");
+        printf("This may indicate a remaining bug or corrupted state.\n");
     } else {
-        printf("STATUS: No UAF detected in this run\n");
-        printf("\nThe race was not triggered this time. Try:\n");
-        printf("  - Running again (it's timing-dependent)\n");
-        printf("  - Increasing iterations: %s 100000 %d\n", argv[0], num_readers);
-        printf("  - Adding more readers:   %s %d 16\n", argv[0], iterations);
-        printf("  - Building with ASan:    make clean && make asan\n");
+        printf("STATUS: SUCCESS - No UAF detected!\n");
+        printf("\nThe atomic refcount operations successfully\n");
+        printf("prevented race conditions under stress.\n");
+        printf("\nTo verify robustness, try more stress:\n");
+        printf("  - More iterations: %s 100000 %d\n", argv[0], num_readers);
+        printf("  - More readers:    %s %d 16\n", argv[0], iterations);
+        printf("  - Build with ASan: make clean && make asan\n");
     }
     printf("==============================================\n");
 

@@ -1,10 +1,11 @@
 /*
  * refobj.c - Reference-counted object implementation
  *
- * INTENTIONALLY BUGGY: Contains a check-then-use race condition.
+ * FIXED: Uses atomic operations to prevent check-then-use race condition.
  */
 
 #include "refobj.h"
+#include "platform.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -18,7 +19,7 @@ refobj_t *refobj_create(int id)
         return NULL;
     }
 
-    obj->refcount = 1;
+    ATOMIC_STORE(&obj->refcount, 1);
     obj->magic = REFOBJ_MAGIC_ALIVE;
     obj->id = id;
 
@@ -34,14 +35,15 @@ refobj_t *refobj_create(int id)
 }
 
 /*
- * BUGGY get-if-alive implementation
+ * FIXED get-if-alive implementation
  *
- * The race condition:
- *   1. Thread A reads refcount and sees > 0
- *   2. Thread B decrements refcount to 0 and frees object
- *   3. Thread A increments refcount of freed memory (UAF!)
+ * Uses atomic compare-exchange (similar to Linux's refcount_inc_not_zero):
+ *   1. Load current refcount atomically
+ *   2. If zero, return NULL (object is dead/being freed)
+ *   3. If non-zero, try to increment atomically via CAS
+ *   4. If CAS fails (concurrent modification), retry
  *
- * Correct implementation would use atomic compare-exchange.
+ * This eliminates the race window by making check-and-increment atomic.
  */
 refobj_t *refobj_get_if_alive(refobj_t *obj)
 {
@@ -50,49 +52,52 @@ refobj_t *refobj_get_if_alive(refobj_t *obj)
     }
 
     /*
-     * BUG: Non-atomic check-then-act pattern
+     * Atomic increment-if-not-zero loop
      *
-     * There is a race window between checking refcount > 0
-     * and incrementing it. Another thread can decrement to 0
-     * and free the object during this window.
+     * This pattern ensures that we only increment if refcount > 0,
+     * and the check+increment happen atomically without a race window.
      */
-
-    /* Step 1: Check if object appears alive */
-    if (obj->refcount > 0) {
+    int expected = ATOMIC_LOAD(&obj->refcount);
+    
+    while (expected > 0) {
         /*
-         * RACE WINDOW HERE!
+         * Try to atomically increment refcount from 'expected' to 'expected+1'
          *
-         * Between the check above and the increment below,
-         * another thread can:
-         *   - Decrement refcount to 0
-         *   - Free the object
+         * ATOMIC_COMPARE_EXCHANGE_WEAK does:
+         *   if (*refcount == expected) {
+         *       *refcount = expected + 1;
+         *       return true;
+         *   } else {
+         *       expected = *refcount;  // Update expected with current value
+         *       return false;
+         *   }
          *
-         * Then our increment operates on freed memory.
+         * All of the above happens atomically, so no race window exists.
          */
-
-        /* Small spin to widen the race window */
-        volatile int spin = 0;
-        for (int i = 0; i < 100; i++) {
-            spin += i;
-        }
-        (void)spin;
-
-        /* Step 2: Increment refcount (may be operating on freed memory!) */
-        obj->refcount++;
-
+        if (ATOMIC_COMPARE_EXCHANGE_WEAK(&obj->refcount, &expected, expected + 1)) {
+            /* Success! We atomically incremented refcount from >0 */
 #ifdef DEBUG
-        fprintf(stderr, "[DEBUG] get_if_alive: object %d refcount now %d\n",
-                obj->id, obj->refcount);
+            fprintf(stderr, "[DEBUG] get_if_alive: object %d refcount now %d\n",
+                    obj->id, expected + 1);
 #endif
-
-        return obj;
+            return obj;
+        }
+        
+        /*
+         * CAS failed because another thread modified refcount concurrently.
+         * 'expected' now contains the current value, so we loop and retry.
+         * If refcount became 0, the while condition will fail and we return NULL.
+         */
     }
 
+    /* Refcount was 0, object is dead or being freed */
     return NULL;
 }
 
 /*
  * Release a reference to the object
+ *
+ * Uses atomic decrement to ensure thread-safe refcount updates.
  */
 void refobj_release(refobj_t *obj)
 {
@@ -100,18 +105,21 @@ void refobj_release(refobj_t *obj)
         return;
     }
 
-    /* Decrement refcount */
-    int old_refcount = obj->refcount;
-    obj->refcount--;
+    /*
+     * Atomically decrement refcount and get the OLD value
+     *
+     * ATOMIC_FETCH_SUB returns the value BEFORE the subtraction,
+     * so if it returns 1, refcount is now 0 and we should free.
+     */
+    int old_refcount = ATOMIC_FETCH_SUB(&obj->refcount, 1);
 
 #ifdef DEBUG
     fprintf(stderr, "[DEBUG] Release: object %d refcount %d -> %d\n",
-            obj->id, old_refcount, obj->refcount);
+            obj->id, old_refcount, old_refcount - 1);
 #endif
-    (void)old_refcount;
 
-    /* If refcount reached 0, free the object */
-    if (obj->refcount == 0) {
+    /* If old refcount was 1, it's now 0 and we should free the object */
+    if (old_refcount == 1) {
 #ifdef DEBUG
         fprintf(stderr, "[DEBUG] Freeing object %d at %p\n", obj->id, (void *)obj);
 #endif
@@ -124,6 +132,10 @@ void refobj_release(refobj_t *obj)
 
         /* Actually free the memory */
         free(obj);
+    } else if (old_refcount <= 0) {
+        /* This should never happen - indicates a double-free bug */
+        fprintf(stderr, "[ERROR] Double-free detected: object %d had refcount %d\n",
+                obj->id, old_refcount);
     }
 }
 
