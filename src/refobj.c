@@ -18,7 +18,8 @@ refobj_t *refobj_create(int id)
         return NULL;
     }
 
-    obj->refcount = 1;
+    /* Initialize atomic refcount to 1 */
+    ATOMIC_STORE(&obj->refcount, 1);
     obj->magic = REFOBJ_MAGIC_ALIVE;
     obj->id = id;
 
@@ -50,44 +51,41 @@ refobj_t *refobj_get_if_alive(refobj_t *obj)
     }
 
     /*
-     * BUG: Non-atomic check-then-act pattern
-     *
-     * There is a race window between checking refcount > 0
-     * and incrementing it. Another thread can decrement to 0
-     * and free the object during this window.
+     * Correct implementation: atomic 'increment if not zero'.
+     * Use a compare-exchange loop so that we cannot
+     * increment a refcount that has reached zero.
      */
 
-    /* Step 1: Check if object appears alive */
-    if (obj->refcount > 0) {
-        /*
-         * RACE WINDOW HERE!
-         *
-         * Between the check above and the increment below,
-         * another thread can:
-         *   - Decrement refcount to 0
-         *   - Free the object
-         *
-         * Then our increment operates on freed memory.
-         */
-
-        /* Small spin to widen the race window */
-        volatile int spin = 0;
-        for (int i = 0; i < 100; i++) {
-            spin += i;
-        }
-        (void)spin;
-
-        /* Step 2: Increment refcount (may be operating on freed memory!) */
-        obj->refcount++;
-
+    /* Load current refcount */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
+    atomic_int expected = ATOMIC_LOAD(&obj->refcount);
+    while (expected != 0) {
+        if (atomic_compare_exchange_weak((atomic_int *)&obj->refcount, &expected, expected + 1)) {
+            /* Successfully acquired a reference */
 #ifdef DEBUG
-        fprintf(stderr, "[DEBUG] get_if_alive: object %d refcount now %d\n",
-                obj->id, obj->refcount);
+            fprintf(stderr, "[DEBUG] get_if_alive: object %d refcount now %d\n",
+                    obj->id, ATOMIC_LOAD(&obj->refcount));
+#endif
+            return obj;
+        }
+        /* expected updated by compare_exchange - try again */
+    }
+#else
+    int expected = ATOMIC_LOAD(&obj->refcount);
+    while (expected != 0) {
+        if (__atomic_compare_exchange_n(&obj->refcount, &expected, expected + 1,
+                                        false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+#ifdef DEBUG
+            fprintf(stderr, "[DEBUG] get_if_alive: object %d refcount now %d\n",
+                    obj->id, ATOMIC_LOAD(&obj->refcount));
+#endif
+            return obj;
+        }
+        /* __atomic_compare_exchange_n updates 'expected' on failure */
+    }
 #endif
 
-        return obj;
-    }
-
+    /* Object is already dead (refcount == 0) */
     return NULL;
 }
 
@@ -100,18 +98,21 @@ void refobj_release(refobj_t *obj)
         return;
     }
 
-    /* Decrement refcount */
-    int old_refcount = obj->refcount;
-    obj->refcount--;
+    /* Atomically decrement refcount and observe the previous value */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
+    int old_refcount = atomic_fetch_sub((atomic_int *)&obj->refcount, 1);
+#else
+    int old_refcount = __atomic_fetch_sub(&obj->refcount, 1, __ATOMIC_SEQ_CST);
+#endif
 
 #ifdef DEBUG
     fprintf(stderr, "[DEBUG] Release: object %d refcount %d -> %d\n",
-            obj->id, old_refcount, obj->refcount);
+            obj->id, old_refcount, ATOMIC_LOAD(&obj->refcount));
 #endif
     (void)old_refcount;
 
-    /* If refcount reached 0, free the object */
-    if (obj->refcount == 0) {
+    /* If refcount reached 0 (old_refcount was 1), free the object */
+    if (old_refcount == 1) {
 #ifdef DEBUG
         fprintf(stderr, "[DEBUG] Freeing object %d at %p\n", obj->id, (void *)obj);
 #endif
