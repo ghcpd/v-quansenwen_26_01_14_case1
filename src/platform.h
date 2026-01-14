@@ -140,9 +140,12 @@
     #define ATOMIC_INT atomic_int
     #define ATOMIC_LONG atomic_long
     #define ATOMIC_INIT(val) ATOMIC_VAR_INIT(val)
-    #define ATOMIC_LOAD(ptr) atomic_load(ptr)
-    #define ATOMIC_STORE(ptr, val) atomic_store(ptr, val)
-    #define ATOMIC_FETCH_ADD(ptr, val) atomic_fetch_add(ptr, val)
+    #define ATOMIC_LOAD(ptr) atomic_load_explicit(ptr, memory_order_acquire)
+    #define ATOMIC_STORE(ptr, val) atomic_store_explicit(ptr, val, memory_order_release)
+    #define ATOMIC_FETCH_ADD(ptr, val) atomic_fetch_add_explicit(ptr, val, memory_order_acq_rel)
+    #define ATOMIC_CMP_EXCHANGE(ptr, expected, desired) \
+        atomic_compare_exchange_strong_explicit(ptr, expected, desired, \
+                                                 memory_order_acq_rel, memory_order_acquire)
 #elif defined(_WIN32)
     /* Windows intrinsics fallback */
     #define ATOMIC_INT volatile long
@@ -151,14 +154,19 @@
     #define ATOMIC_LOAD(ptr) (*(ptr))
     #define ATOMIC_STORE(ptr, val) (*(ptr) = (val))
     #define ATOMIC_FETCH_ADD(ptr, val) InterlockedExchangeAdd((ptr), (val))
+    #define ATOMIC_CMP_EXCHANGE(ptr, expected, desired) \
+        (InterlockedCompareExchange((ptr), (desired), *(expected)) == *(expected) ? \
+         (*(expected) = (desired), 1) : (*(expected) = InterlockedCompareExchange((ptr), 0, 0), 0))
 #else
     /* GCC/Clang builtins fallback */
     #define ATOMIC_INT volatile int
     #define ATOMIC_LONG volatile long
     #define ATOMIC_INIT(val) (val)
-    #define ATOMIC_LOAD(ptr) __atomic_load_n(ptr, __ATOMIC_SEQ_CST)
-    #define ATOMIC_STORE(ptr, val) __atomic_store_n(ptr, val, __ATOMIC_SEQ_CST)
-    #define ATOMIC_FETCH_ADD(ptr, val) __atomic_fetch_add(ptr, val, __ATOMIC_SEQ_CST)
+    #define ATOMIC_LOAD(ptr) __atomic_load_n(ptr, __ATOMIC_ACQUIRE)
+    #define ATOMIC_STORE(ptr, val) __atomic_store_n(ptr, val, __ATOMIC_RELEASE)
+    #define ATOMIC_FETCH_ADD(ptr, val) __atomic_fetch_add(ptr, val, __ATOMIC_ACQ_REL)
+    #define ATOMIC_CMP_EXCHANGE(ptr, expected, desired) \
+        __atomic_compare_exchange_n(ptr, expected, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
 #endif
 
 #endif /* PLATFORM_H */
